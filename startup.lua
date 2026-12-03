@@ -21,9 +21,9 @@ local CONFIG = {
   permitSide   = "back", -- ON only while ARMED
   alarmSide    = "top",  -- ON while TRIPPED, except when idling
   demandSide   = "left", -- redstone here means power is wanted (demand mode)
-  idleBelow    = 0.05,   -- demand mode: idle when less than this share of SU is used...
-  idleAfter    = 120,    -- ...for this many seconds
-  idleRetry    = 600,    -- demand cannot be measured while off, so try again after this
+  idleBelow    = 0.05,   -- demand mode: idle when this share of SU or less is used...
+  idleAfter    = 60,     -- ...for this many seconds
+  idleRetry    = 300,    -- demand cannot be measured while off, so try again after this
   refillBelow  = 32,     -- refill a Rod Input at or below this many rods
   restartDelay = 15,     -- seconds conditions must stay good before refuelling
   maxRestarts  = 3,      -- automatic restarts allowed per restartWindow...
@@ -60,7 +60,7 @@ local latch = { reason = "", kind = "manual", origins = {} }
 local inputTypes = settings.get("reactor.inputTypes", {}) -- Rod Input -> rod it holds
 local log, alerts = {}, {}
 local restarts = settings.get("reactor.restarts", {})
-local telemetry, history = {}, {}
+local telemetry, history, suHistory = {}, {}, {} -- histories hold shares of the limit
 
 -- pcall that still lets Ctrl+T stop the program.
 local function try(fn, ...)
@@ -467,7 +467,7 @@ end
 
 local function checkDemand(t)
   local idle = state.demandMode and state.mode == "ARMED" and not redstone.getInput(CONFIG.demandSide)
-    and t.capacity and t.capacity > 0 and t.stress < t.capacity * CONFIG.idleBelow
+    and t.capacity and t.capacity > 0 and t.stress <= t.capacity * CONFIG.idleBelow
   state.idleSince = idle and (state.idleSince or os.clock()) or nil
   if idle and os.clock() - state.idleSince >= CONFIG.idleAfter then
     trip("Low SU demand", "idle")
@@ -488,6 +488,11 @@ local function trackUsage(key, value)
   if used > 0 and elapsed >= 30 then u.left = value * elapsed / used end
 end
 
+local function record(list, value)
+  list[#list + 1] = value
+  if #list > 200 then table.remove(list, 1) end
+end
+
 local function telemetryLoop()
   while true do
     local ok, result = try(readTelemetry)
@@ -498,8 +503,11 @@ local function telemetryLoop()
       for _, key in ipairs({ "fuel", "graphite", "coolant" }) do trackUsage(key, result[key]) end
     end
     if state.limit and not state.sensorFault then
-      history[#history + 1] = state.heat
-      if #history > 200 then table.remove(history, 1) end
+      record(history, state.heat / state.limit)
+    end
+    if telemetry.capacity then
+      local cap = telemetry.capacity
+      record(suHistory, cap > 0 and telemetry.stress / cap or 0)
     end
     sleep(1)
   end
@@ -654,6 +662,11 @@ local function heatColor(frac)
   return frac >= CONFIG.tripAt and colors.red or frac >= 0.75 and colors.orange or colors.lime
 end
 
+local function suColor(frac)
+  return frac >= 1 and colors.red or frac >= 0.9 and colors.orange
+    or frac <= CONFIG.idleBelow and colors.gray or colors.cyan
+end
+
 local function timeLeft(key)
   local left = usage[key] and usage[key].left
   if not left then return "" end
@@ -749,18 +762,32 @@ local function drawScreen(name, target)
         telemetry.stress > telemetry.capacity and colors.red or colors.cyan)
     end
 
-    -- Heat graph: newest sample on the right, dashed line at the trip point.
-    local top, bottom, gw = 11, buttonTop - 2, w - 2
-    if limit and bottom - top >= 2 and gw > 0 then
-      local rows, shown = bottom - top + 1, math.min(#history, gw)
-      text(2, 10, ("Heat, last %ds"):format(shown), colors.lightGray)
-      for i = 0, shown - 1 do
-        local frac = math.max(0, math.min(1, history[#history - i] / limit))
+    -- Newest sample on the right; the dashed line is the trip point.
+    local top, bottom = 11, buttonTop - 2
+    local rows = bottom - top + 1
+    local function graph(x, width, title, samples, colorOf, lineAt)
+      text(x, 10, title:sub(1, width), colors.lightGray)
+      for i = 0, math.min(#samples, width) - 1 do
+        local frac = math.max(0, math.min(1, samples[#samples - i]))
         for y = bottom - math.ceil(rows * frac) + 1, bottom do
-          text(w - 1 - i, y, " ", nil, heatColor(frac))
+          text(x + width - 1 - i, y, " ", nil, colorOf(frac))
         end
       end
-      text(2, bottom - math.ceil(rows * CONFIG.tripAt) + 1, ("- "):rep(math.ceil(gw / 2)):sub(1, gw), colors.red)
+      if lineAt then
+        text(x, bottom - math.ceil(rows * lineAt) + 1,
+          ("- "):rep(math.ceil(width / 2)):sub(1, width), colors.red)
+      end
+    end
+    if rows >= 3 and w > 2 then
+      local both = telemetry.capacity and w >= 30
+      local half = both and math.floor((w - 4) / 2) or w - 2
+      if limit then
+        graph(2, half, ("Heat, last %ds"):format(math.min(#history, half)), history, heatColor, CONFIG.tripAt)
+      end
+      if both then
+        local share = suHistory[#suHistory] or 0
+        graph(w - half, half, ("SU used: %d%%"):format(math.floor(share * 100 + 0.5)), suHistory, suColor)
+      end
     end
   end
 
