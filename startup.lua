@@ -110,7 +110,11 @@ end
 local function ejectFuel()
   local inputs, jobs, fault = rodInputs(), {}, nil
   if #inputs == 0 then fault = "No Rod Inputs on the network" end
-  if not CONFIG.dumpChest then fault = "No dump chest set" end
+  if not CONFIG.dumpChest then
+    state.fuelCleared = false
+    state.ejectNote = "FUEL NOT REMOVED: reactor.dumpChest not set"
+    return
+  end
   for i, input in ipairs(inputs) do
     jobs[i] = function()
       local ok, err = try(ejectFrom, input)
