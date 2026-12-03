@@ -4,7 +4,8 @@
 -- When coolant and graphite are available again, the fuel is put back.
 --
 -- Required once:  set reactor.dumpChest minecraft:chest_0
--- Automatic restart needs a wired modem on the Fluid Input(s).
+-- A wired modem on every Fluid Input enables coolant checks and automatic restart
+-- after a fault. Without it, check the coolant yourself and press START.
 -- Optional: Stressometer (measured SU), monitors, speaker, Chat Box (alerts).
 -- Optional settings:
 --   set reactor.supplyChest minecraft:barrel_0   refill rods from this inventory
@@ -286,9 +287,13 @@ local function requireRestartConditions()
   if next(latch.origins) == nil then error("No removed fuel on record (press RESET)", 0) end
   if chestFuel() == 0 then error("Dump chest has no reactor fuel", 0) end
   local supply = readSupply()
-  if not supply.coolant then error("No modem on the Fluid Input", 0) end
-  local need = CONFIG.coolants[supply.coolantName]
-  if not need or supply.coolant < need * 2 then error("Waiting for coolant", 0) end
+  if supply.coolant and supply.allFluidsWired then
+    local need = CONFIG.coolants[supply.coolantName]
+    if not need or supply.coolant < need * 2 then error("Waiting for coolant", 0) end
+  elseif latch.kind == "fault" and not state.restartRequested then
+    -- Coolant is unknown: a person must check it before restarting after a fault.
+    error("Coolant not monitored - press START", 0)
+  end
   -- Margin, so burning one rod does not shut it down again.
   local graphite = math.min(64, math.ceil(state.blueprint.countCooledRod * 1.5))
   if supply.graphite < graphite then
@@ -732,7 +737,7 @@ local function drawScreen(name, target)
       bar(7, "Coolant", telemetry.coolant, math.max(144000, telemetry.coolant),
         short(telemetry.coolant) .. " mB" .. timeLeft("coolant"), low and colors.red or colors.blue)
     else
-      text(2, 7, "Coolant  no modem on Fluid Input", colors.orange)
+      text(2, 7, "Coolant  not monitored", colors.orange)
     end
 
     local rpm = math.floor(math.max(0, heat) / CONFIG.heatPerRpm)
