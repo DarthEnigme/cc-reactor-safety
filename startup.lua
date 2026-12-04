@@ -664,7 +664,7 @@ end
 
 local function suColor(frac)
   return frac >= 1 and colors.red or frac >= 0.9 and colors.orange
-    or frac <= CONFIG.idleBelow and colors.gray or colors.cyan
+    or frac <= CONFIG.idleBelow and colors.lightBlue or colors.cyan
 end
 
 local function timeLeft(key)
@@ -765,11 +765,13 @@ local function drawScreen(name, target)
     -- Newest sample on the right; the dashed line is the trip point.
     local top, bottom = 11, buttonTop - 2
     local rows = bottom - top + 1
-    local function graph(x, width, title, samples, colorOf, lineAt)
+    local function graph(x, width, title, samples, colorOf, scale, lineAt)
       text(x, 10, title:sub(1, width), colors.lightGray)
+      text(x, bottom, ("_"):rep(width), colors.gray) -- baseline, visible at zero
       for i = 0, math.min(#samples, width) - 1 do
         local frac = math.max(0, math.min(1, samples[#samples - i]))
-        for y = bottom - math.ceil(rows * frac) + 1, bottom do
+        local height = math.min(rows, math.ceil(rows * frac / scale))
+        for y = bottom - height + 1, bottom do
           text(x + width - 1 - i, y, " ", nil, colorOf(frac))
         end
       end
@@ -782,11 +784,16 @@ local function drawScreen(name, target)
       local both = telemetry.capacity and w >= 30
       local half = both and math.floor((w - 4) / 2) or w - 2
       if limit then
-        graph(2, half, ("Heat, last %ds"):format(math.min(#history, half)), history, heatColor, CONFIG.tripAt)
+        graph(2, half, ("Heat, last %ds"):format(math.min(#history, half)), history, heatColor, 1, CONFIG.tripAt)
       end
       if both then
+        -- Scaled to the highest visible use, so low use is still readable.
+        local peak = 0.01
+        for i = math.max(1, #suHistory - half + 1), #suHistory do peak = math.max(peak, suHistory[i]) end
         local share = suHistory[#suHistory] or 0
-        graph(w - half, half, ("SU used: %d%%"):format(math.floor(share * 100 + 0.5)), suHistory, suColor)
+        local scale = math.min(1, peak)
+        graph(w - half, half, ("SU %.1f%% (top %d%%)"):format(share * 100, math.ceil(scale * 100)),
+          suHistory, suColor, scale)
       end
     end
   end
