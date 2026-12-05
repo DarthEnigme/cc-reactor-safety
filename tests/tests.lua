@@ -42,7 +42,7 @@ test("tank: arms and reads coolant from the supply tank", function()
   eq(P.state.mode, "ARMED", "mode")
   local c = P.getTelemetry().coolant
   eq(c.source, "tank", "source") eq(c.amount, 50000, "amount")
-  has(P.screen(51, 19), "50.0k mB (tank)", "screen")
+  has(P.screen(51, 19), "Tank     50.0k mB", "screen")
 end)
 
 test("tank: low supply tank shuts down as a fault after 3 reads", function()
@@ -165,7 +165,7 @@ test("cube: unreadable while idle stays idle with a warning", function()
   cube.stored = 100
   P.tick()
   eq(P.state.mode, "TRIPPED")
-  eq(P.state.note, "Energy cube unreadable - staying idle")
+  eq(P.state.note, "Energy storage unreadable - staying idle")
 end)
 
 test("cube: unreadable while running does not idle", function()
@@ -226,7 +226,7 @@ test("screen: sections, cube stored and rate, rate graph", function()
   P.tick()
   local s = P.screen(51, 19)
   has(s, "Reactor") has(s, "Supply") has(s, "Power")
-  has(s, "Cube     60%  600 J") has(s, "Rate     +1 J/t") has(s, "Cube  +1 J/t  60%")
+  has(s, "Energy   60%  600 J") has(s, "Rate     +1 J/t") has(s, "Energy  +1 J/t  60%")
   cube.stored = 400
   P.tick() P.tick()
   has(P.screen(51, 19), "Rate     -1.0 J/t")
@@ -252,9 +252,9 @@ test("cube: found by itself when not set, and remembered", function()
   W.cube("advancedEnergyCube_0", 500, 1000)
   local P = loadProgram(W, source, { ["reactor.dumpChest"] = "minecraft:chest_0" })
   P.tick()
-  eq(P.CONFIG.energyCube, "advancedEnergyCube_0")
-  eq(W.settings["reactor.energyCube"], "advancedEnergyCube_0", "saved")
-  has(P.log[#P.log], "Energy cube found: advancedEnergyCube_0")
+  eq(P.CONFIG.energyStores[1], "advancedEnergyCube_0")
+  eq(W.settings["reactor.energyStores"][1], "advancedEnergyCube_0", "saved")
+  has(P.log[#P.log], "Energy storage found: advancedEnergyCube_0")
   eq(P.getTelemetry().energy.fraction, 0.5)
 end)
 
@@ -269,6 +269,48 @@ test("energy levels can be percentages; bad levels fall back", function()
   eq(P.CONFIG.energyIdleAt, 0.8) eq(P.CONFIG.energyWakeAt, 0.2)
   local _, P2 = world({ cube = 0.5, settings = { ["reactor.energyIdleAt"] = 20, ["reactor.energyWakeAt"] = 50 } })
   eq(P2.CONFIG.energyIdleAt, 0.95) eq(P2.CONFIG.energyWakeAt, 0.30)
+end)
+
+test("storage: several cubes and a matrix count as one store", function()
+  local W = makeWorld()
+  W.inventory("createnuclear:reactor_input_0", 1).add(URANIUM, 20)
+  W.inventory("createnuclear:reactor_input_1", 1).add(GRAPHITE, 10)
+  W.inventory("minecraft:chest_0", 27)
+  W.tank("create:fluid_tank_0", "minecraft:water", 50000)
+  W.cube("basicEnergyCube_0", 100, 1000)
+  W.cube("advancedEnergyCube_0", 900, 1000)
+  local P = loadProgram(W, source, { ["reactor.dumpChest"] = "minecraft:chest_0",
+    ["reactor.coolantTank"] = "create:fluid_tank_0", ["reactor.demandMode"] = true })
+  P.tick() P.tick()
+  eq(#P.CONFIG.energyStores, 2, "both found") eq(P.getTelemetry().energy.fraction, 0.5, "combined")
+  eq(P.getTelemetry().energy.input, nil, "cubes report no flows")
+  local s = P.screen(51, 19) has(s, "Power (2 stores)") has(s, "50%  1.0k J")
+  -- One store missing: the total is unknown rather than wrong.
+  W.peripherals.basicEnergyCube_0 = nil
+  P.tick()
+  eq(P.getTelemetry().energy, nil)
+  has(P.getTelemetry().energyFault, "Energy store not found: basicEnergyCube_0")
+end)
+
+test("storage: a matrix shows what goes in and out, and drives demand", function()
+  local W = makeWorld()
+  W.inventory("createnuclear:reactor_input_0", 1).add(URANIUM, 20)
+  W.inventory("createnuclear:reactor_input_1", 1).add(GRAPHITE, 10)
+  W.inventory("minecraft:chest_0", 27)
+  W.tank("create:fluid_tank_0", "minecraft:water", 50000)
+  local matrix = W.matrix("inductionPort_0", 5e6, 1e7, 3000, 1200)
+  local P = loadProgram(W, source, { ["reactor.dumpChest"] = "minecraft:chest_0",
+    ["reactor.coolantTank"] = "create:fluid_tank_0", ["reactor.demandMode"] = true })
+  P.tick() P.tick()
+  eq(P.getTelemetry().energy.input, 3000) eq(P.getTelemetry().energy.output, 1200)
+  local s = P.screen(51, 19)
+  has(s, "In/Out   3.0k / 1.2k J/t") has(s, "Energy  produced 3.0k J/t  used 1.2k J/t")
+  matrix.stored = 9.7e6
+  P.tick() P.tick(6) -- full, then full for longer than energyIdleAfter
+  eq(P.getLatch().kind, "idle", "idles when full: " .. tostring(P.getLatch().reason))
+  matrix.stored = 2e6
+  P.tick()
+  eq(P.state.mode, "WAITING", "restarts when low")
 end)
 
 ---------------------------------------------------------------- Buttons

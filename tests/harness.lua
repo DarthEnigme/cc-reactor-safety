@@ -78,6 +78,15 @@ function makeWorld()
     return t
   end
 
+  -- An Induction Matrix port: like a cube, plus what went in and out last tick (J/t).
+  function W.matrix(name, stored, max, input, output)
+    local m = W.cube(name, stored, max)
+    m.input, m.output = input, output
+    m.methods.getLastInput = function() return m.input end
+    m.methods.getLastOutput = function() return m.output end
+    return m
+  end
+
   function W.cube(name, stored, max)
     local c = { types = { basicEnergyCube = true }, stored = stored, max = max }
     c.methods = {
@@ -128,6 +137,12 @@ function makeEnv(W, userSettings)
       return p.methods[m](...)
     end,
     wrap = function(n) return wrap(W, n) end,
+    getMethods = function(n)
+      local p, out = W.peripherals[n], {}
+      if not p then return nil end
+      for m in pairs(p.methods) do out[#out + 1] = m end
+      return out
+    end,
     find = function(t)
       for _, n in ipairs(names()) do if W.peripherals[n].types[t] then return wrap(W, n) end end
     end,
