@@ -30,6 +30,7 @@ function makeWorld()
       end,
       size = function() return inv.size end,
       pushItems = function(to, slot, limit)
+        if inv.onPush then inv.onPush() end -- lets a test act in the middle of a transfer
         local it = inv.slots[slot]
         if not it then return 0 end
         local target = W.peripherals[to]

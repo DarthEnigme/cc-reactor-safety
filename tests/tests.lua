@@ -271,6 +271,38 @@ test("energy levels can be percentages; bad levels fall back", function()
   eq(P2.CONFIG.energyIdleAt, 0.95) eq(P2.CONFIG.energyWakeAt, 0.30)
 end)
 
+---------------------------------------------------------------- Buttons
+
+test("buttons: AUTO and DEMAND wait for the next safety check", function()
+  local W, P = world({ tank = 50000 })
+  P.tick()
+  P.ACTIONS.a() P.ACTIONS.d()
+  eq(P.state.autoEnabled, true, "auto before check") eq(P.state.demandMode, false, "demand before check")
+  P.check()
+  eq(P.state.autoEnabled, false, "auto after check") eq(P.state.demandMode, true, "demand after check")
+  eq(W.settings["reactor.autoRestart"], false, "saved")
+end)
+
+test("buttons: STOP during refuelling keeps it shut down", function()
+  local W, P = world({ tank = 50000 })
+  P.tick()
+  W.heat = 240
+  P.tick()
+  W.heat = 10
+  P.tick() -- cool: the restart delay starts
+  eq(P.state.mode, "TRIPPED", "tripped")
+  local chest, stopped = W.peripherals["minecraft:chest_0"], false
+  chest.onPush = function()
+    if not stopped then stopped = true P.ACTIONS.s() end
+  end
+  P.tick(16)
+  eq(stopped, true, "STOP pressed while refuelling")
+  eq(P.state.mode, "TRIPPED") eq(P.getLatch().kind, "manual")
+  chest.onPush = nil
+  P.tick()
+  eq(W.peripherals["createnuclear:reactor_input_0"].count(URANIUM), 0, "fuel removed again")
+end)
+
 ---------------------------------------------------------------- Unchanged behaviour
 
 test("SU demand mode still idles and retries without a cube", function()
