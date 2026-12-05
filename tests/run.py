@@ -5,6 +5,7 @@
 
 Needs Lua through lupa:  pip install -r tests/requirements.txt
 """
+import subprocess
 import sys
 from pathlib import Path
 
@@ -18,6 +19,10 @@ def read(path):
 
 
 def main():
+    # startup.lua is built from src/: test what the computer will actually download.
+    build = HERE.parent / "tools" / "build.py"
+    if subprocess.run([sys.executable, str(build), "--check"]).returncode != 0:
+        return 1
     script = "preview.lua" if "--preview" in sys.argv[1:] else "tests.lua"
     lua = lua54.LuaRuntime()
     lua.execute(read(HERE / "harness.lua"))
