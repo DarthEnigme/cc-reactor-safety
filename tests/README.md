@@ -15,6 +15,8 @@ python tests/run.py --preview    # print the screen at 51x19, 57x24 and 79x38
 | `preview.lua` | A running reactor drawn as text |
 | `run.py` | Loads the harness and runs one of the two scripts |
 
+`run.py` first checks that `startup.lua` matches `src/` (`python tools/build.py --check`), so the tests run against the file the computer downloads.
+
 ## How it works
 
 `loadProgram` takes `startup.lua` up to its `---- Start` section and returns its local functions instead of starting the loops. A test then calls `P.tick(seconds)`, which:
@@ -37,4 +39,5 @@ A test changes the world between ticks. For example, it can set `W.heat` or empt
 ## Differences from the game
 
 - CC's Lua rounds floats given to `%d` down. Lua 5.4 raises an error instead, so the harness changes `string.format` to round them down too.
+- Reading an unknown global is an error. A function that uses something defined further down in `src/` would get `nil` in the game, so the harness fails it here instead. `mekanismEnergyHelper` is the one optional global.
 - Peripheral method names and return values match what the program uses, not every detail of the mods. For example, an empty Create tank returns no tanks.

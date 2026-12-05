@@ -119,7 +119,14 @@ local function wrap(W, name)
 end
 
 function makeEnv(W, userSettings)
-  local env = setmetatable({}, { __index = _G })
+  -- Strict: reading an unknown global is an error, so a function that uses a local
+  -- defined further down (and so gets a nil global) fails the tests.
+  local OPTIONAL = { mekanismEnergyHelper = true } -- globals that may be absent in-game
+  local env = setmetatable({}, { __index = function(_, k)
+    local v = _G[k]
+    if v == nil and not OPTIONAL[k] then error("unknown global: " .. tostring(k), 2) end
+    return v
+  end })
   for k, v in pairs(userSettings or {}) do W.settings[k] = v end
   local names = function()
     local out = {}

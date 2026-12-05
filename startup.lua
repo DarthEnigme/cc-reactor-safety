@@ -1,4 +1,5 @@
 -- Create: Nuclear safety controller (CC: Tweaked + Advanced Peripherals)
+-- Built from src/ by tools/build.py: change those files, not this one.
 -- Watches the Reactor Controller through a Block Reader. If it gets too hot,
 -- every rod except graphite is moved from the Rod Inputs to a dump chest.
 -- When coolant and graphite are available again, the fuel is put back.
@@ -75,6 +76,8 @@ local badEnergyLevels = not (0 <= CONFIG.energyWakeAt and CONFIG.energyWakeAt < 
   and CONFIG.energyIdleAt <= 1)
 if badEnergyLevels then CONFIG.energyIdleAt, CONFIG.energyWakeAt = 0.95, 0.30 end
 
+---------------------------------------------------------------- Shared state
+
 local LATCH = ".reactor_tripped"
 local CONTROLLER = "createnuclear:reactor_controller"
 local MAX_BAD_READS = 3
@@ -138,7 +141,7 @@ local function loadLog()
   for line in text:gmatch("[^\n]+") do log[#log + 1] = line end
 end
 
----------------------------------------------------------------- State
+---------------------------------------------------------------- Latch
 
 local function setMode(mode, reason)
   state.mode, state.reason = mode, reason
@@ -341,7 +344,7 @@ local function ejectFuel()
   if fault then state.note = "FUEL NOT REMOVED: " .. fault end
 end
 
----------------------------------------------------------------- Demand
+---------------------------------------------------------------- Energy storage
 
 local function isEnergyStore(name)
   local lower = name:lower() -- basicEnergyCube_0, advancedEnergyCube_0, ..., inductionPort_0
@@ -403,6 +406,8 @@ local function readEnergy()
 end
 
 local function percent(fraction) return ("%d%%"):format(math.floor(fraction * 100 + 0.5)) end
+
+---------------------------------------------------------------- Demand
 
 -- Where demand mode looks. idleReason(t): why power is not wanted now, or nil.
 -- wakeBlocked(t): why the idle reactor must stay idle; or nil, and why it may restart.
@@ -834,25 +839,7 @@ local function updateLoop()
   end
 end
 
----------------------------------------------------------------- Screen
-
-local STYLE = {
-  WAITING = { title = "NOT PROTECTED", color = colors.orange },
-  ARMED   = { title = "ARMED", color = colors.green },
-  TRIPPED = { title = "SHUT DOWN", color = colors.red },
-  IDLE    = { title = "IDLE", color = colors.blue },
-}
-local buttons = {} -- screen name -> list of { x1, x2, y1, y2, action }
-
-local ACTIONS = {
-  s = function() trip("Manual shutdown", "manual") end, -- at once: cuts the permit straight away
-  r = function() commands[#commands + 1] = "start" end,
-  m = function() commands[#commands + 1] = "reset" end,
-  a = function() commands[#commands + 1] = "auto" end,
-  d = function() commands[#commands + 1] = "demand" end,
-  l = function() state.page = state.page == "main" and "log" or "main" end,
-  u = function() state.updateRequested = true end,
-}
+---------------------------------------------------------------- Display
 
 local function short(n)
   if n >= 1e6 then return ("%.2fM"):format(n / 1e6) end
@@ -963,6 +950,26 @@ local function powerRows()
   if #rows == 0 then rows[1] = { "Nothing", "connected", colors.gray } end
   return rows
 end
+
+---------------------------------------------------------------- Screen
+
+local STYLE = {
+  WAITING = { title = "NOT PROTECTED", color = colors.orange },
+  ARMED   = { title = "ARMED", color = colors.green },
+  TRIPPED = { title = "SHUT DOWN", color = colors.red },
+  IDLE    = { title = "IDLE", color = colors.blue },
+}
+local buttons = {} -- screen name -> list of { x1, x2, y1, y2, action }
+
+local ACTIONS = {
+  s = function() trip("Manual shutdown", "manual") end, -- at once: cuts the permit straight away
+  r = function() commands[#commands + 1] = "start" end,
+  m = function() commands[#commands + 1] = "reset" end,
+  a = function() commands[#commands + 1] = "auto" end,
+  d = function() commands[#commands + 1] = "demand" end,
+  l = function() state.page = state.page == "main" and "log" or "main" end,
+  u = function() state.updateRequested = true end,
+}
 
 local function drawScreen(name, target)
   local w, h = target.getSize()
