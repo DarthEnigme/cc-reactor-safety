@@ -4,18 +4,36 @@
 -- When coolant and graphite are available again, the fuel is put back.
 --
 -- Required once:  set reactor.dumpChest minecraft:chest_0
--- A wired modem on every Fluid Input enables coolant checks and automatic restart
--- after a fault. Without it, check the coolant yourself and press START.
+-- Coolant checks (low-coolant shutdown, automatic restart after a fault) need either
+-- a wired modem on every Fluid Input, or, when a pipe uses the Fluid Input's face,
+-- the tank that feeds that pipe:  set reactor.coolantTank create:fluid_tank_0
+-- The tank's level is not the reactor's: a stopped pump or a broken pipe between
+-- them is not detected (the overheat shutdown still is). Without either, check the
+-- coolant yourself and press START.
 -- Optional: Stressometer (measured SU), monitors, speaker, Chat Box (alerts).
 -- Optional settings:
 --   set reactor.supplyChest minecraft:barrel_0   refill rods from this inventory
 --   set reactor.webhook <url>                    Discord alerts
+--   set reactor.energyCube basicEnergyCube_0     demand mode follows this
+--                                                Mekanism Energy Cube's charge
+--   set reactor.energyIdleAt 95                  ...idle at or above this % full
+--   set reactor.energyWakeAt 30                  ...restart at or below this %
+
+-- A share setting, given as 0-1 or as a percentage.
+local function share(name, default)
+  local value = tonumber(settings.get(name)) or default
+  return value > 1 and value / 100 or value
+end
 
 local CONFIG = {
   tripAt       = 0.90,   -- fraction of the danger limit (meltdown starts above 1.00)
   interval     = 0.25,   -- seconds between safety checks
   dumpChest    = settings.get("reactor.dumpChest"),
   supplyChest  = settings.get("reactor.supplyChest"),
+  coolantTank  = settings.get("reactor.coolantTank"),
+  energyCube   = settings.get("reactor.energyCube"),
+  energyIdleAt = share("reactor.energyIdleAt", 0.95),
+  energyWakeAt = share("reactor.energyWakeAt", 0.30), -- between the two, nothing changes
   webhook      = settings.get("reactor.webhook"),
   updateUrl    = "https://raw.githubusercontent.com/DarthEnigme/cc-reactor-safety/main/startup.lua",
   permitSide   = "back", -- ON only while ARMED
@@ -38,7 +56,11 @@ local CONFIG = {
   -- Reactor Output: 1 RPM per 32 Q, 64000 SU per RPM
   heatPerRpm   = 32,
   suPerRpm     = 64000,
+  energyIdleAfter = 5,   -- seconds the cube must stay full before idling
 }
+local badEnergyLevels = not (0 <= CONFIG.energyWakeAt and CONFIG.energyWakeAt < CONFIG.energyIdleAt
+  and CONFIG.energyIdleAt <= 1)
+if badEnergyLevels then CONFIG.energyIdleAt, CONFIG.energyWakeAt = 0.95, 0.30 end
 
 local LATCH = ".reactor_tripped"
 local CONTROLLER = "createnuclear:reactor_controller"
@@ -55,12 +77,21 @@ local state = {
   lowReads = 0, page = "main",
 }
 -- Saved to disk while tripped, so a reboot cannot lose it.
--- kind: "fault" (may restart by itself), "manual" (needs a person) or "idle"
 local latch = { reason = "", kind = "manual", origins = {} }
+-- How each kind of shutdown behaves. auto: who may restart it without a person.
+--   "guarded": AUTO, after restartDelay, counted, and only with coolant monitored
+--   "demand":  demand mode, when power is wanted again
+local KINDS = {
+  fault  = { alarm = true,  prefix = "SHUT DOWN: ", auto = "guarded" },
+  manual = { alarm = true,  prefix = "SHUT DOWN: " },
+  idle   = { alarm = false, prefix = "Idle: ", auto = "demand", style = "IDLE" },
+}
+local function latchKind() return KINDS[latch.kind] end
 local inputTypes = settings.get("reactor.inputTypes", {}) -- Rod Input -> rod it holds
 local log, alerts = {}, {}
 local restarts = settings.get("reactor.restarts", {})
-local telemetry, history, suHistory = {}, {}, {} -- histories hold shares of the limit
+-- Histories hold shares: of the heat limit, of SU capacity, of the cube's capacity.
+local telemetry, history, suHistory, energyHistory = {}, {}, {}, {}
 
 -- pcall that still lets Ctrl+T stop the program.
 local function try(fn, ...)
@@ -98,7 +129,7 @@ end
 local function setMode(mode, reason)
   state.mode, state.reason = mode, reason
   redstone.setOutput(CONFIG.permitSide, mode == "ARMED")
-  redstone.setOutput(CONFIG.alarmSide, mode == "TRIPPED" and latch.kind ~= "idle")
+  redstone.setOutput(CONFIG.alarmSide, mode == "TRIPPED" and latchKind().alarm)
 end
 
 local function saveLatch()
@@ -127,7 +158,7 @@ local function trip(reason, kind)
     enterTripped()
   end
   saveLatch()
-  event((kind == "idle" and "Idle: " or "SHUT DOWN: ") .. reason)
+  event(KINDS[kind].prefix .. reason)
 end
 
 local function loadLatch()
@@ -139,7 +170,7 @@ local function loadLatch()
   -- Anything unreadable (or from an older version) needs a person to restart it.
   latch = type(saved) == "table" and type(saved.origins) == "table" and saved
     or { reason = text, origins = {} }
-  latch.kind = latch.kind or "manual"
+  if not KINDS[latch.kind] then latch.kind = "manual" end
   enterTripped()
 end
 
@@ -180,7 +211,54 @@ end
 
 local function rodInputs() return networked("inventory") end
 
--- What is in the reactor's inputs right now.
+-- Returns name if a peripheral of that type is attached, else raises a readable message.
+local function requirePeripheral(name, ptype, label)
+  if not peripheral.isPresent(name) or (ptype and not peripheral.hasType(name, ptype)) then
+    error(label .. " not found: " .. name, 0)
+  end
+  return name
+end
+
+-- Side names such as "left" cannot exchange items over the cable network.
+local function requireNetworkedInventory(name, label)
+  if not name:find(":", 1, true) then error(label .. " not on network: " .. name, 0) end
+  return requirePeripheral(name, "inventory", label)
+end
+
+-- Coolant in the named tanks: { amount, need (shutdown level, nil if no coolant), source }
+local function coolantIn(names, source)
+  local coolant = { amount = 0, source = source }
+  for _, name in ipairs(names) do
+    for _, tank in pairs(peripheral.call(name, "tanks")) do
+      local need = CONFIG.coolants[tank.name]
+      if need then coolant.amount, coolant.need = coolant.amount + tank.amount, need end
+    end
+  end
+  return coolant
+end
+
+-- The coolant reading, nil when nothing is set up to measure it, or raises why it is unknown.
+-- Prefers the Fluid Inputs themselves; the supply tank cannot see a stopped pump or broken pipe.
+local function readCoolant()
+  local inputs = networked("fluid_storage")
+  -- A partial total would look like low coolant, so only trust a complete one.
+  if #inputs > 0 and #inputs >= (state.fluidInputCount or 0) then
+    return coolantIn(inputs, "inputs")
+  end
+  if CONFIG.coolantTank then
+    return coolantIn({ requirePeripheral(CONFIG.coolantTank, "fluid_storage", "Coolant tank") }, "tank")
+  end
+  if #inputs > 0 then error("Not every Fluid Input has a modem", 0) end
+end
+
+-- "unknown", "low" (shut down), "ok", or "plenty" (twice the shutdown level: may restart)
+local function coolantLevel(coolant)
+  if not coolant then return "unknown" end
+  if not coolant.need or coolant.amount < coolant.need then return "low" end
+  return coolant.amount < coolant.need * 2 and "ok" or "plenty"
+end
+
+-- What is in the reactor's inputs right now. A coolant problem never hides the rods.
 local function readSupply()
   local supply = { fuel = 0, graphite = 0 }
   for _, input in ipairs(rodInputs()) do
@@ -189,29 +267,14 @@ local function readSupply()
       supply[key] = supply[key] + item.count
     end
   end
-  local fluidInputs = networked("fluid_storage")
-  -- A partial total would look like low coolant, so only trust a complete one.
-  supply.allFluidsWired = #fluidInputs >= (state.fluidInputCount or 0)
-  for _, input in ipairs(fluidInputs) do
-    supply.coolant = supply.coolant or 0
-    for _, tank in pairs(peripheral.call(input, "tanks")) do
-      if CONFIG.coolants[tank.name] then
-        supply.coolant, supply.coolantName = supply.coolant + tank.amount, tank.name
-      end
-    end
-  end
+  local ok, coolant = try(readCoolant)
+  supply.coolant, supply.coolantFault = ok and coolant or nil, not ok and tostring(coolant) or nil
   return supply
 end
 
 local function requireDumpChest()
-  local chest = CONFIG.dumpChest
-  if not chest then error("Run: set reactor.dumpChest <name>", 0) end
-  -- Side names such as "left" cannot exchange items over the cable network.
-  if not chest:find(":", 1, true) or not peripheral.isPresent(chest)
-    or not peripheral.hasType(chest, "inventory") then
-    error("Dump chest not on network: " .. chest, 0)
-  end
-  return chest
+  if not CONFIG.dumpChest then error("Run: set reactor.dumpChest <name>", 0) end
+  return requireNetworkedInventory(CONFIG.dumpChest, "Dump chest")
 end
 
 -- Raises a readable message if a shutdown would not work right now.
@@ -264,6 +327,79 @@ local function ejectFuel()
   if fault then state.note = "FUEL NOT REMOVED: " .. fault end
 end
 
+---------------------------------------------------------------- Demand
+
+-- The Energy Cube's charge, readable even while the reactor is off.
+local lastEnergy
+local function readEnergy()
+  local name = requirePeripheral(CONFIG.energyCube, nil, "Energy cube")
+  local stored, max = peripheral.call(name, "getEnergy"), peripheral.call(name, "getMaxEnergy")
+  if type(stored) ~= "number" or type(max) ~= "number" or max <= 0 then
+    error("Energy cube gave no reading", 0)
+  end
+  local energy = { stored = stored, fraction = math.max(0, math.min(1, stored / max)), time = os.clock() }
+  local last = lastEnergy
+  if last and energy.time > last.time then -- per second, smoothed
+    local rate = (stored - last.stored) / (energy.time - last.time)
+    energy.rate = last.rate and last.rate * 0.8 + rate * 0.2 or rate
+  end
+  lastEnergy = energy
+  return energy
+end
+
+local function percent(fraction) return ("%d%%"):format(math.floor(fraction * 100 + 0.5)) end
+
+-- Where demand mode looks. idleReason(t): why power is not wanted now, or nil.
+-- wakeBlocked(t): why the idle reactor must stay idle; or nil, and why it may restart.
+local suDemand = {
+  idleAfter = CONFIG.idleAfter,
+  idleReason = function(t)
+    if t.capacity and t.capacity > 0 and t.stress <= t.capacity * CONFIG.idleBelow then
+      return "Low SU demand"
+    end
+  end,
+  -- SU cannot be measured while the reactor is off, so try again after a while.
+  wakeBlocked = function()
+    local left = CONFIG.idleRetry - (now() - (latch.since or 0))
+    if left > 0 then return ("Low demand - next try in %ds"):format(math.ceil(left)) end
+    return nil, "to check demand"
+  end,
+}
+
+-- Hysteresis: full at energyIdleAt, empty enough at energyWakeAt. An unreadable cube
+-- changes nothing.
+local cubeDemand = {
+  idleAfter = CONFIG.energyIdleAfter,
+  idleReason = function(t)
+    if t.energy and t.energy.fraction >= CONFIG.energyIdleAt then
+      return "Energy store full: " .. percent(t.energy.fraction)
+    end
+  end,
+  wakeBlocked = function(t)
+    if not t.energy then return "Energy cube unreadable - staying idle" end
+    if t.energy.fraction > CONFIG.energyWakeAt then
+      return ("Energy %s, restart at %s"):format(percent(t.energy.fraction), percent(CONFIG.energyWakeAt))
+    end
+    return nil, "at " .. percent(t.energy.fraction) .. " charge"
+  end,
+}
+
+local demand = CONFIG.energyCube and cubeDemand or suDemand
+
+local function checkDemand(t)
+  local reason = state.demandMode and state.mode == "ARMED"
+    and not redstone.getInput(CONFIG.demandSide) and demand.idleReason(t)
+  state.idleSince = reason and (state.idleSince or os.clock()) or nil
+  if reason and os.clock() - state.idleSince >= demand.idleAfter then trip(reason, "idle") end
+end
+
+-- For an idle shutdown: why it must stay idle; or nil, and why it may restart.
+local function demandBlocked()
+  if not state.demandMode then return nil, "with demand mode off" end
+  if redstone.getInput(CONFIG.demandSide) then return nil, "on request" end
+  return demand.wakeBlocked(telemetry)
+end
+
 ---------------------------------------------------------------- Restart
 
 local function isCool()
@@ -287,11 +423,10 @@ local function requireRestartConditions()
   if next(latch.origins) == nil then error("No removed fuel on record (press RESET)", 0) end
   if chestFuel() == 0 then error("Dump chest has no reactor fuel", 0) end
   local supply = readSupply()
-  if supply.coolant and supply.allFluidsWired then
-    local need = CONFIG.coolants[supply.coolantName]
-    if not need or supply.coolant < need * 2 then error("Waiting for coolant", 0) end
-  elseif latch.kind == "fault" and not state.restartRequested then
-    -- Coolant is unknown: a person must check it before restarting after a fault.
+  local coolant = coolantLevel(supply.coolant)
+  if coolant == "low" or coolant == "ok" then error("Waiting for coolant", 0) end
+  if coolant == "unknown" and latchKind().auto == "guarded" and not state.restartRequested then
+    -- A person must check the coolant before restarting after a fault.
     error("Coolant not monitored - press START", 0)
   end
   -- Margin, so burning one rod does not shut it down again.
@@ -339,15 +474,12 @@ local function saveSettings()
   settings.save()
 end
 
--- Why this shutdown must not restart by itself, or nil.
+-- Why this shutdown must not restart by itself; or nil, and why it may.
 local function autoBlocked()
-  if latch.kind == "idle" then
-    local left = CONFIG.idleRetry - (now() - (latch.since or 0))
-    if not state.demandMode or left <= 0 or redstone.getInput(CONFIG.demandSide) then return end
-    return ("Low demand - next try in %ds"):format(math.ceil(left))
-  end
+  local auto = latchKind().auto
+  if auto == "demand" then return demandBlocked() end
+  if not auto then return "Fuel removed - press START" end
   if not state.autoEnabled then return "Auto restart is off - press START" end
-  if latch.kind ~= "fault" then return "Fuel removed - press START" end
   if recentRestarts() >= CONFIG.maxRestarts then return "Too many restarts - press START" end
 end
 
@@ -359,12 +491,13 @@ local function tryRestart()
     return
   end
 
-  local manual = state.restartRequested
-  local blocked = not manual and autoBlocked()
+  local manual, blocked, why = state.restartRequested, nil, nil
+  if not manual then blocked, why = autoBlocked() end
   if blocked then
     state.goodSince, state.note = nil, blocked
     return
   end
+  local guarded = not manual and latchKind().auto == "guarded"
   local ready, fault = try(requireRestartConditions)
   if not ready then
     state.goodSince, state.note = nil, tostring(fault)
@@ -372,19 +505,19 @@ local function tryRestart()
   end
   state.goodSince = state.goodSince or os.clock()
   local wait = CONFIG.restartDelay - (os.clock() - state.goodSince)
-  if not manual and latch.kind == "fault" and wait > 0 then
+  if guarded and wait > 0 then
     state.note = ("Restarting in %ds"):format(math.ceil(wait))
     return
   end
   -- S or A may have been pressed during the network calls above.
   local function stillWanted()
-    return state.restartRequested or latch.kind == "idle"
-      or (latch.kind == "fault" and state.autoEnabled)
+    local auto = latchKind().auto
+    return state.restartRequested or auto == "demand" or (auto == "guarded" and state.autoEnabled)
   end
   if not stillWanted() then return end
 
   state.note = "Refuelling"
-  if not manual and latch.kind == "fault" then -- count first, so a crash still counts
+  if guarded then -- count first, so a crash still counts
     restarts[#restarts + 1] = now()
     saveSettings()
   end
@@ -393,7 +526,8 @@ local function tryRestart()
   if not ok or moved == 0 then
     trip("Refuel failed: " .. (ok and "inputs full" or tostring(moved)), "manual")
   elseif stillWanted() then
-    clearLatch((manual and "Restarted by hand, " or "Restarted, ") .. moved .. " rods returned")
+    local how = manual and "by hand" or why or "automatically"
+    clearLatch(("Restarted %s, %d rods returned"):format(how, moved))
   end
 end
 
@@ -440,10 +574,18 @@ end
 ---------------------------------------------------------------- Telemetry
 
 -- Kept apart so slow reads never delay the heat check.
+-- Each part is read on its own, so one missing peripheral does not hide the others.
 local function readTelemetry()
-  local t = readSupply()
+  local ok, t = try(readSupply)
+  t = ok and t or { supplyFault = tostring(t) }
   local gauge = peripheral.find("Create_Stressometer")
-  if gauge then t.stress, t.capacity = gauge.getStress(), gauge.getStressCapacity() end
+  if gauge then
+    try(function() t.stress, t.capacity = gauge.getStress(), gauge.getStressCapacity() end)
+  end
+  if CONFIG.energyCube then
+    local read, energy = try(readEnergy)
+    t.energy, t.energyFault = read and energy or nil, not read and tostring(energy) or nil
+  end
   return t
 end
 
@@ -453,9 +595,9 @@ local function lowSupply(t)
   if t.graphite < state.blueprint.countCooledRod then
     return ("Low graphite: %d / %d"):format(t.graphite, state.blueprint.countCooledRod)
   end
-  if t.coolant and t.allFluidsWired then
-    local need = CONFIG.coolants[t.coolantName]
-    if not need or t.coolant < need then return ("Low coolant: %d mB"):format(t.coolant) end
+  if coolantLevel(t.coolant) == "low" then
+    local where = t.coolant.source == "tank" and " in supply tank" or ""
+    return ("Low coolant%s: %d mB"):format(where, t.coolant.amount)
   end
 end
 
@@ -463,15 +605,6 @@ local function checkSupply(t)
   local low = state.mode ~= "TRIPPED" and lowSupply(t)
   state.lowReads = low and state.lowReads + 1 or 0
   if state.lowReads >= MAX_BAD_READS then trip(low, "fault") end
-end
-
-local function checkDemand(t)
-  local idle = state.demandMode and state.mode == "ARMED" and not redstone.getInput(CONFIG.demandSide)
-    and t.capacity and t.capacity > 0 and t.stress <= t.capacity * CONFIG.idleBelow
-  state.idleSince = idle and (state.idleSince or os.clock()) or nil
-  if idle and os.clock() - state.idleSince >= CONFIG.idleAfter then
-    trip("Low SU demand", "idle")
-  end
 end
 
 -- Time left is measured from real use; a refill or shutdown starts a new measurement.
@@ -498,9 +631,11 @@ local function telemetryLoop()
     local ok, result = try(readTelemetry)
     telemetry = ok and result or {}
     if ok then
-      checkSupply(result)
+      if not result.supplyFault then checkSupply(result) end
       checkDemand(result)
-      for _, key in ipairs({ "fuel", "graphite", "coolant" }) do trackUsage(key, result[key]) end
+      trackUsage("fuel", result.fuel)
+      trackUsage("graphite", result.graphite)
+      trackUsage("coolant", result.coolant and result.coolant.amount)
     end
     if state.limit and not state.sensorFault then
       record(history, state.heat / state.limit)
@@ -509,6 +644,7 @@ local function telemetryLoop()
       local cap = telemetry.capacity
       record(suHistory, cap > 0 and telemetry.stress / cap or 0)
     end
+    if telemetry.energy then record(energyHistory, telemetry.energy.fraction) end
     sleep(1)
   end
 end
@@ -539,9 +675,7 @@ end
 local function refillAll()
   local chest = CONFIG.supplyChest
   if chest == CONFIG.dumpChest then error("Supply and dump chest must differ", 0) end
-  if not chest:find(":", 1, true) or not peripheral.isPresent(chest) then
-    error("Supply chest not on network: " .. chest, 0)
-  end
+  requireNetworkedInventory(chest, "Supply chest")
   for _, input in ipairs(rodInputs()) do refillInput(input) end
 end
 
@@ -667,6 +801,10 @@ local function suColor(frac)
     or frac <= CONFIG.idleBelow and colors.lightBlue or colors.cyan
 end
 
+local function energyColor(frac)
+  return frac <= CONFIG.energyWakeAt and colors.orange or colors.yellow
+end
+
 local function timeLeft(key)
   local left = usage[key] and usage[key].left
   if not left then return "" end
@@ -682,12 +820,10 @@ local function statusNote()
   if state.mode == "TRIPPED" then
     return state.note, state.fuelCleared and colors.yellow or colors.red
   end
-  if state.refillFault then return state.refillFault, colors.orange end
-  if telemetry.coolant and not telemetry.allFluidsWired then
-    return "Not every Fluid Input has a modem", colors.orange
-  end
-  return ("Auto restart %s, demand mode %s"):format(state.autoEnabled and "on" or "off",
-    state.demandMode and "on" or "off"), colors.gray
+  local fault = state.refillFault or telemetry.coolantFault or telemetry.energyFault
+  if fault then return fault, colors.orange end
+  return ("Auto restart %s, demand mode %s%s"):format(state.autoEnabled and "on" or "off",
+    state.demandMode and "on" or "off", CONFIG.energyCube and " (cube)" or ""), colors.gray
 end
 
 local function drawScreen(name, target)
@@ -712,7 +848,7 @@ local function drawScreen(name, target)
     text(math.max(12, w - #shown), y, shown)
   end
 
-  local style = STYLE[state.mode == "TRIPPED" and latch.kind == "idle" and "IDLE" or state.mode]
+  local style = STYLE[state.mode == "TRIPPED" and latchKind().style or state.mode]
   text(1, 1, (" "):rep(w), nil, style.color)
   text(2, 1, "REACTOR", colors.white, style.color)
   text(math.max(10, w - #style.title), 1, style.title, colors.white, style.color)
@@ -734,68 +870,99 @@ local function drawScreen(name, target)
 
   local function drawMain()
     local heat, limit, blueprint = state.heat or 0, state.limit, state.blueprint
+    local y = 3
+    local function line(label, s, color) -- next row: a label, then text
+      y = y + 1
+      text(2, y, label, colors.lightGray)
+      text(11, y, s, color)
+    end
+    local function barLine(...) y = y + 1 bar(y, ...) end
+
     if limit then
-      bar(4, "Heat", heat, limit, ("%d/%d Q"):format(heat, limit), heatColor(heat / limit))
+      barLine("Heat", heat, limit, ("%d/%d Q"):format(heat, limit), heatColor(heat / limit))
     else
-      text(2, 4, "Heat     no reading", colors.orange)
+      line("Heat", "no reading", colors.orange)
     end
     local fuel, graphite = telemetry.fuel or 0, telemetry.graphite or 0
     local graphiteLow = blueprint and graphite < blueprint.countCooledRod
-    bar(5, "Fuel", fuel, math.max(64, fuel), fuel .. timeLeft("fuel"), colors.lime)
-    bar(6, "Graphite", graphite, math.max(64, graphite), graphite .. timeLeft("graphite"),
+    barLine("Fuel", fuel, math.max(64, fuel), fuel .. timeLeft("fuel"), colors.lime)
+    barLine("Graphite", graphite, math.max(64, graphite), graphite .. timeLeft("graphite"),
       graphiteLow and colors.red or colors.lightGray)
-    if telemetry.coolant then
-      local need = CONFIG.coolants[telemetry.coolantName]
-      local low = not need or telemetry.coolant < need
-      bar(7, "Coolant", telemetry.coolant, math.max(144000, telemetry.coolant),
-        short(telemetry.coolant) .. " mB" .. timeLeft("coolant"), low and colors.red or colors.blue)
+    local coolant = telemetry.coolant
+    if coolant then
+      local low = coolantLevel(coolant) == "low"
+      barLine(coolant.source == "tank" and "Cool tank" or "Coolant", coolant.amount,
+        math.max(144000, coolant.amount), short(coolant.amount) .. " mB" .. timeLeft("coolant"),
+        low and colors.red or colors.blue)
     else
-      text(2, 7, "Coolant  not monitored", colors.orange)
+      line("Coolant", "not monitored", colors.orange)
+    end
+    if CONFIG.energyCube then
+      local energy = telemetry.energy
+      if energy then
+        local rate = energy.rate or 0
+        barLine("Energy", energy.fraction, 1, ("%s %s %s%s/s"):format(short(energy.stored),
+          percent(energy.fraction), rate < 0 and "-" or "+", short(math.abs(rate))),
+          energyColor(energy.fraction))
+      else
+        line("Energy", "unreadable", colors.orange)
+      end
     end
 
     local rpm = math.floor(math.max(0, heat) / CONFIG.heatPerRpm)
-    text(2, 8, "Output", colors.lightGray)
-    text(11, 8, ("~%s SU (%d RPM total)"):format(short(rpm * CONFIG.suPerRpm), rpm), colors.cyan)
+    line("Output", ("~%s SU (%d RPM total)"):format(short(rpm * CONFIG.suPerRpm), rpm), colors.cyan)
     if telemetry.capacity then
-      text(2, 9, "Network", colors.lightGray)
-      text(11, 9, ("%s / %s SU used"):format(short(telemetry.stress), short(telemetry.capacity)),
+      line("Network", ("%s / %s SU used"):format(short(telemetry.stress), short(telemetry.capacity)),
         telemetry.stress > telemetry.capacity and colors.red or colors.cyan)
     end
 
     -- Newest sample on the right; the dashed line is the trip point.
-    local top, bottom = 11, buttonTop - 2
-    local rows = bottom - top + 1
-    local function graph(x, width, title, samples, colorOf, scale, lineAt)
-      text(x, 10, title:sub(1, width), colors.lightGray)
+    local titleRow, bottom = y + 1, buttonTop - 2
+    local rows = bottom - titleRow
+    local function graph(x, width, g)
+      local samples, scale = g.samples, 1
+      if g.peak then -- scaled to the highest visible value, so low values are still readable
+        scale = 0.01
+        for i = math.max(1, #samples - width + 1), #samples do scale = math.max(scale, samples[i]) end
+        scale = math.min(1, scale)
+      end
+      text(x, titleRow, g.title(width, scale):sub(1, width), colors.lightGray)
       text(x, bottom, ("_"):rep(width), colors.gray) -- baseline, visible at zero
       for i = 0, math.min(#samples, width) - 1 do
         local frac = math.max(0, math.min(1, samples[#samples - i]))
         local height = math.min(rows, math.ceil(rows * frac / scale))
-        for y = bottom - height + 1, bottom do
-          text(x + width - 1 - i, y, " ", nil, colorOf(frac))
+        for row = bottom - height + 1, bottom do
+          text(x + width - 1 - i, row, " ", nil, g.colorOf(frac))
         end
       end
-      if lineAt then
-        text(x, bottom - math.ceil(rows * lineAt) + 1,
+      if g.lineAt then
+        text(x, bottom - math.ceil(rows * g.lineAt) + 1,
           ("- "):rep(math.ceil(width / 2)):sub(1, width), colors.red)
       end
     end
-    if rows >= 3 and w > 2 then
-      local both = telemetry.capacity and w >= 30
-      local half = both and math.floor((w - 4) / 2) or w - 2
-      if limit then
-        graph(2, half, ("Heat, last %ds"):format(math.min(#history, half)), history, heatColor, 1, CONFIG.tripAt)
-      end
-      if both then
-        -- Scaled to the highest visible use, so low use is still readable.
-        local peak = 0.01
-        for i = math.max(1, #suHistory - half + 1), #suHistory do peak = math.max(peak, suHistory[i]) end
-        local share = suHistory[#suHistory] or 0
-        local scale = math.min(1, peak)
-        graph(w - half, half, ("SU %.1f%% (top %d%%)"):format(share * 100, math.ceil(scale * 100)),
-          suHistory, suColor, scale)
-      end
+
+    local graphs = {}
+    if limit then
+      graphs[#graphs + 1] = { samples = history, colorOf = heatColor, lineAt = CONFIG.tripAt,
+        title = function(width) return ("Heat, last %ds"):format(math.min(#history, width)) end }
     end
+    if telemetry.energy then
+      graphs[#graphs + 1] = { samples = energyHistory, colorOf = energyColor,
+        title = function() return "Charge " .. percent(telemetry.energy.fraction) end }
+    end
+    if telemetry.capacity then
+      graphs[#graphs + 1] = { samples = suHistory, colorOf = suColor, peak = true,
+        title = function(width, scale)
+          local used = ("SU %.1f%%"):format((suHistory[#suHistory] or 0) * 100)
+          local full = ("%s (top %d%%)"):format(used, math.ceil(scale * 100))
+          return #full <= width and full or used
+        end }
+    end
+    -- Side by side, two columns apart; as many as fit at 13 columns or more.
+    local count = math.min(#graphs, math.max(1, math.floor(w / 15)))
+    if rows < 3 or count == 0 then return end
+    local width = math.floor((w - 2 - 2 * (count - 1)) / count)
+    for i = 1, width > 0 and count or 0 do graph(2 + (i - 1) * (width + 2), width, graphs[i]) end
   end
 
   if state.page == "log" then drawLog() else drawMain() end
@@ -844,7 +1011,7 @@ local function screenLoop()
       end)
     end
     frame = frame + 1
-    if state.mode == "TRIPPED" and latch.kind ~= "idle" and frame % 2 == 0 then
+    if state.mode == "TRIPPED" and latchKind().alarm and frame % 2 == 0 then
       local speaker = peripheral.find("speaker")
       if speaker then try(speaker.playNote, "bit", 3, 18) end
     end
@@ -873,6 +1040,7 @@ end
 
 setMode("WAITING", "Starting")
 loadLog()
+if badEnergyLevels then event("Energy levels invalid, using 95% / 30%") end
 loadLatch()
 local ok, err = pcall(parallel.waitForAny, safetyLoop, telemetryLoop, screenLoop,
   refillLoop, alertLoop, updateLoop, inputLoop)
