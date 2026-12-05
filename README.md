@@ -1,5 +1,7 @@
 # cc-reactor-safety
 
+> **This project has moved to [earlgrey-cc](https://github.com/DarthEnigme/earlgrey-cc/tree/main/reactor-safety).** This repo is no longer updated. A computer already running the script switches to the new location the next time you update it from the in-game screen.
+
 This is a safety controller for a **Create: Nuclear** reactor. It runs on a **CC: Tweaked** computer.
 
 The computer reads the reactor's heat. If the heat reaches 90% of the meltdown limit, it shuts the reactor down by moving every fuel rod into a dump chest. Graphite rods stay in place. When it is safe again, it puts the same rods back.
@@ -27,7 +29,7 @@ It can also:
 Run these on the computer. The program must be called `startup.lua` so that it starts by itself and can update itself.
 
 ```
-wget https://raw.githubusercontent.com/DarthEnigme/cc-reactor-safety/main/startup.lua startup.lua
+wget https://raw.githubusercontent.com/DarthEnigme/earlgrey-cc/main/reactor-safety/startup.lua startup.lua
 set reactor.dumpChest minecraft:chest_0
 reboot
 ```
