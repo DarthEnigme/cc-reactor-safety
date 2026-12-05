@@ -525,11 +525,8 @@ local function tryRestart()
     state.note = ("Restarting in %ds"):format(math.ceil(wait))
     return
   end
-  -- S or A may have been pressed during the network calls above.
-  local function stillWanted()
-    local auto = latchKind().auto
-    return state.restartRequested or auto == "demand" or (auto == "guarded" and state.autoEnabled)
-  end
+  -- STOP may have been pressed during the network calls above; other buttons wait for the next check.
+  local function stillWanted() return state.restartRequested or latch.kind ~= "manual" end
   if not stillWanted() then return end
 
   state.note = "Refuelling"
@@ -563,7 +560,27 @@ local function readSensor()
   end
 end
 
+-- Buttons other than STOP wait here, so a check never sees them change halfway through.
+local commands = {}
+local COMMANDS = {
+  start = function() state.restartRequested = state.mode == "TRIPPED" end,
+  reset = function() state.resetRequested = state.mode == "TRIPPED" end,
+  auto = function()
+    state.autoEnabled = not state.autoEnabled
+    saveSettings()
+  end,
+  demand = function()
+    state.demandMode = not state.demandMode
+    saveSettings()
+  end,
+}
+
+local function applyCommands()
+  while #commands > 0 do COMMANDS[table.remove(commands, 1)]() end
+end
+
 local function check()
+  applyCommands()
   readSensor()
   if state.mode ~= "TRIPPED" then
     local ready, fault = try(requireShutdownPath)
@@ -786,17 +803,11 @@ local STYLE = {
 local buttons = {} -- screen name -> list of { x1, x2, y1, y2, action }
 
 local ACTIONS = {
-  s = function() trip("Manual shutdown", "manual") end,
-  r = function() state.restartRequested = state.mode == "TRIPPED" end,
-  m = function() state.resetRequested = state.mode == "TRIPPED" end,
-  a = function()
-    state.autoEnabled = not state.autoEnabled
-    saveSettings()
-  end,
-  d = function()
-    state.demandMode = not state.demandMode
-    saveSettings()
-  end,
+  s = function() trip("Manual shutdown", "manual") end, -- at once: cuts the permit straight away
+  r = function() commands[#commands + 1] = "start" end,
+  m = function() commands[#commands + 1] = "reset" end,
+  a = function() commands[#commands + 1] = "auto" end,
+  d = function() commands[#commands + 1] = "demand" end,
   l = function() state.page = state.page == "main" and "log" or "main" end,
   u = function() state.updateRequested = true end,
 }
