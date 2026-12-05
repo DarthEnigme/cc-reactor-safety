@@ -14,9 +14,10 @@
 -- Optional settings:
 --   set reactor.supplyChest minecraft:barrel_0   refill rods from this inventory
 --   set reactor.webhook <url>                    Discord alerts
---   set reactor.energyCube basicEnergyCube_0     demand mode follows this
---                                                Mekanism Energy Cube's charge
---   set reactor.energyIdleAt 95                  ...idle at or above this % full
+--   set reactor.energyCube advancedEnergyCube_0  demand mode follows this Mekanism
+--                                                Energy Cube's charge (found by itself
+--                                                when not set: put a modem on it)
+--   set reactor.energyIdleAt 95                 ...idle at or above this % full
 --   set reactor.energyWakeAt 30                  ...restart at or below this %
 
 -- A share setting, given as 0-1 or as a percentage.
@@ -90,7 +91,7 @@ local function latchKind() return KINDS[latch.kind] end
 local inputTypes = settings.get("reactor.inputTypes", {}) -- Rod Input -> rod it holds
 local log, alerts = {}, {}
 local restarts = settings.get("reactor.restarts", {})
--- Histories hold shares: of the heat limit, of SU capacity, of the cube's capacity.
+-- History of heat (share of the limit), SU { used, produced } and the cube's rate (J/s).
 local telemetry, history, suHistory, energyHistory = {}, {}, {}, {}
 
 -- pcall that still lets Ctrl+T stop the program.
@@ -329,7 +330,21 @@ end
 
 ---------------------------------------------------------------- Demand
 
--- The Energy Cube's charge, readable even while the reactor is off.
+-- The configured Energy Cube, or else the first one on the network, which is then remembered.
+local function findEnergyCube()
+  if CONFIG.energyCube then return CONFIG.energyCube end
+  for _, name in ipairs(peripheral.getNames()) do
+    if name:lower():find("energycube", 1, true) then -- basicEnergyCube_0, advancedEnergyCube_0, ...
+      CONFIG.energyCube = name
+      settings.set("reactor.energyCube", name)
+      settings.save()
+      event("Energy cube found: " .. name)
+      return name
+    end
+  end
+end
+
+-- The Energy Cube's charge, in Joules, readable even while the reactor is off.
 local lastEnergy
 local function readEnergy()
   local name = requirePeripheral(CONFIG.energyCube, nil, "Energy cube")
@@ -384,20 +399,21 @@ local cubeDemand = {
   end,
 }
 
-local demand = CONFIG.energyCube and cubeDemand or suDemand
+-- The cube takes over from SU once there is one.
+local function demandSource() return CONFIG.energyCube and cubeDemand or suDemand end
 
 local function checkDemand(t)
   local reason = state.demandMode and state.mode == "ARMED"
-    and not redstone.getInput(CONFIG.demandSide) and demand.idleReason(t)
+    and not redstone.getInput(CONFIG.demandSide) and demandSource().idleReason(t)
   state.idleSince = reason and (state.idleSince or os.clock()) or nil
-  if reason and os.clock() - state.idleSince >= demand.idleAfter then trip(reason, "idle") end
+  if reason and os.clock() - state.idleSince >= demandSource().idleAfter then trip(reason, "idle") end
 end
 
 -- For an idle shutdown: why it must stay idle; or nil, and why it may restart.
 local function demandBlocked()
   if not state.demandMode then return nil, "with demand mode off" end
   if redstone.getInput(CONFIG.demandSide) then return nil, "on request" end
-  return demand.wakeBlocked(telemetry)
+  return demandSource().wakeBlocked(telemetry)
 end
 
 ---------------------------------------------------------------- Restart
@@ -582,7 +598,7 @@ local function readTelemetry()
   if gauge then
     try(function() t.stress, t.capacity = gauge.getStress(), gauge.getStressCapacity() end)
   end
-  if CONFIG.energyCube then
+  if findEnergyCube() then
     local read, energy = try(readEnergy)
     t.energy, t.energyFault = read and energy or nil, not read and tostring(energy) or nil
   end
@@ -641,10 +657,9 @@ local function telemetryLoop()
       record(history, state.heat / state.limit)
     end
     if telemetry.capacity then
-      local cap = telemetry.capacity
-      record(suHistory, cap > 0 and telemetry.stress / cap or 0)
+      record(suHistory, { used = telemetry.stress, produced = telemetry.capacity })
     end
-    if telemetry.energy then record(energyHistory, telemetry.energy.fraction) end
+    if telemetry.energy and telemetry.energy.rate then record(energyHistory, telemetry.energy.rate) end
     sleep(1)
   end
 end
@@ -788,7 +803,9 @@ local ACTIONS = {
 
 local function short(n)
   if n >= 1e6 then return ("%.2fM"):format(n / 1e6) end
+  if n >= 1e5 then return ("%dk"):format(n / 1e3) end
   if n >= 1e3 then return ("%.1fk"):format(n / 1e3) end
+  if n < 100 and n % 1 ~= 0 then return ("%.1f"):format(n) end
   return ("%d"):format(n)
 end
 
@@ -796,13 +813,34 @@ local function heatColor(frac)
   return frac >= CONFIG.tripAt and colors.red or frac >= 0.75 and colors.orange or colors.lime
 end
 
-local function suColor(frac)
-  return frac >= 1 and colors.red or frac >= 0.9 and colors.orange
-    or frac <= CONFIG.idleBelow and colors.lightBlue or colors.cyan
+local function suColor(used, produced)
+  return used > produced and colors.red or used >= produced * 0.9 and colors.orange or colors.cyan
 end
 
 local function energyColor(frac)
   return frac <= CONFIG.energyWakeAt and colors.orange or colors.yellow
+end
+
+-- Mekanism reports Joules; its helper API converts them to FE when it is there.
+local function energyUnits(joules)
+  local helper = mekanismEnergyHelper
+  if helper and helper.joulesToFE then
+    local ok, fe = try(helper.joulesToFE, 1000000)
+    if ok and type(fe) == "number" and fe > 0 then return joules * fe / 1000000, "FE" end
+  end
+  return joules, "J"
+end
+
+-- "+1.2k FE/t" from Joules per second.
+local function rateText(joulesPerSecond)
+  local value, unit = energyUnits(joulesPerSecond / 20)
+  return ("%s%s %s/t"):format(value < 0 and "-" or "+", short(math.abs(value)), unit)
+end
+
+-- Rows a bar fills; too small a share to see draws nothing.
+local function barRows(share, rows)
+  if share < 0.05 then return 0 end
+  return math.min(rows, math.max(1, math.floor(rows * share + 0.5)))
 end
 
 local function timeLeft(key)
@@ -826,26 +864,73 @@ local function statusNote()
     state.demandMode and "on" or "off", CONFIG.energyCube and " (cube)" or ""), colors.gray
 end
 
+-- Rows for the Supply and Power sections: { label, value, color }.
+local function supplyRows()
+  local fuel, graphite, coolant = telemetry.fuel or 0, telemetry.graphite or 0, telemetry.coolant
+  local graphiteLow = state.blueprint and graphite < state.blueprint.countCooledRod
+  local rows = {
+    { "Fuel", fuel .. timeLeft("fuel"), colors.white },
+    { "Graphite", graphite .. timeLeft("graphite"), graphiteLow and colors.red or colors.white },
+  }
+  if coolant then
+    local where = coolant.source == "tank" and " (tank)" or ""
+    rows[3] = { "Coolant", short(coolant.amount) .. " mB" .. where .. timeLeft("coolant"),
+      coolantLevel(coolant) == "low" and colors.red or colors.lightBlue }
+  else
+    rows[3] = { "Coolant", "not monitored", colors.orange }
+  end
+  return rows
+end
+
+local function powerRows()
+  local rows, cube = {}, telemetry.energy
+  if cube then
+    local stored, unit = energyUnits(cube.stored)
+    rows[#rows + 1] = { "Cube", ("%s  %s %s"):format(percent(cube.fraction), short(stored), unit),
+      energyColor(cube.fraction) }
+    if cube.rate then -- green while charging, red while draining
+      rows[#rows + 1] = { "Rate", rateText(cube.rate), cube.rate < 0 and colors.red or colors.lime }
+    end
+  elseif CONFIG.energyCube then
+    rows[#rows + 1] = { "Cube", "unreadable", colors.orange }
+  end
+  if telemetry.capacity then
+    rows[#rows + 1] = { "SU", ("%s / %s"):format(short(telemetry.stress), short(telemetry.capacity)),
+      suColor(telemetry.stress, telemetry.capacity) }
+  end
+  if #rows == 0 then rows[1] = { "Nothing", "connected", colors.gray } end
+  return rows
+end
+
 local function drawScreen(name, target)
   local w, h = target.getSize()
   local t = window.create(target, 1, 1, w, h, false) -- buffered: no flicker
   t.setBackgroundColor(colors.black)
   t.clear()
 
-  local function text(x, y, s, fg, bg)
+  -- Writes s at x, y, cut to width and to the screen's edge.
+  local function text(x, y, s, fg, bg, width)
     if y < 1 or y > h or x < 1 or x > w then return end
     t.setCursorPos(x, y)
     t.setTextColor(fg or colors.white)
     t.setBackgroundColor(bg or colors.black)
-    t.write(s:sub(1, w - x + 1))
+    t.write(s:sub(1, math.min(width or w, w - x + 1)))
   end
-  local function bar(y, label, value, max, shown, color)
-    local frac = max > 0 and math.max(0, math.min(1, value / max)) or 0
-    local width = math.max(1, w - 12 - #shown)
-    text(2, y, label, colors.lightGray)
-    text(11, y, (" "):rep(width), nil, colors.gray)
-    text(11, y, (" "):rep(math.floor(width * frac + 0.5)), nil, color)
-    text(math.max(12, w - #shown), y, shown)
+  local function cell(x, y, color) text(x, y, " ", nil, color) end
+  -- A section title on a gray strip: parts are { text, color } pairs.
+  local function header(x, y, width, ...)
+    text(x, y, (" "):rep(width), nil, colors.gray)
+    local at = x + 1
+    for _, part in ipairs({ ... }) do
+      text(at, y, part[1], part[2] or colors.white, colors.gray, x + width - at)
+      at = at + #part[1]
+    end
+  end
+  local function fields(x, y, width, rows)
+    for i, row in ipairs(rows) do
+      text(x, y + i - 1, row[1], colors.lightGray, nil, width)
+      if width > 9 then text(x + 9, y + i - 1, row[2], row[3], nil, width - 9) end
+    end
   end
 
   local style = STYLE[state.mode == "TRIPPED" and latchKind().style or state.mode]
@@ -857,7 +942,7 @@ local function drawScreen(name, target)
   local note, noteColor = statusNote()
   text(2, 3, note, noteColor)
 
-  local buttonHeight = h >= 17 and 3 or 1
+  local buttonHeight = h >= 24 and 3 or 1
   local buttonTop = h - buttonHeight + 1
 
   local function drawLog()
@@ -868,104 +953,102 @@ local function drawScreen(name, target)
     end
   end
 
-  local function drawMain()
-    local heat, limit, blueprint = state.heat or 0, state.limit, state.blueprint
-    local y = 3
-    local function line(label, s, color) -- next row: a label, then text
-      y = y + 1
-      text(2, y, label, colors.lightGray)
-      text(11, y, s, color)
-    end
-    local function barLine(...) y = y + 1 bar(y, ...) end
-
-    if limit then
-      barLine("Heat", heat, limit, ("%d/%d Q"):format(heat, limit), heatColor(heat / limit))
-    else
-      line("Heat", "no reading", colors.orange)
-    end
-    local fuel, graphite = telemetry.fuel or 0, telemetry.graphite or 0
-    local graphiteLow = blueprint and graphite < blueprint.countCooledRod
-    barLine("Fuel", fuel, math.max(64, fuel), fuel .. timeLeft("fuel"), colors.lime)
-    barLine("Graphite", graphite, math.max(64, graphite), graphite .. timeLeft("graphite"),
-      graphiteLow and colors.red or colors.lightGray)
-    local coolant = telemetry.coolant
-    if coolant then
-      local low = coolantLevel(coolant) == "low"
-      barLine(coolant.source == "tank" and "Cool tank" or "Coolant", coolant.amount,
-        math.max(144000, coolant.amount), short(coolant.amount) .. " mB" .. timeLeft("coolant"),
-        low and colors.red or colors.blue)
-    else
-      line("Coolant", "not monitored", colors.orange)
-    end
-    if CONFIG.energyCube then
-      local energy = telemetry.energy
-      if energy then
-        local rate = energy.rate or 0
-        barLine("Energy", energy.fraction, 1, ("%s %s %s%s/s"):format(short(energy.stored),
-          percent(energy.fraction), rate < 0 and "-" or "+", short(math.abs(rate))),
-          energyColor(energy.fraction))
-      else
-        line("Energy", "unreadable", colors.orange)
+  -- Newest sample on the right.
+  local function heatGraph(x, top, width, rows)
+    for i = 0, math.min(#history, width) - 1 do
+      local frac = math.max(0, math.min(1, history[#history - i]))
+      for r = 0, math.min(rows, math.ceil(rows * frac)) - 1 do
+        cell(x + width - 1 - i, top + rows - 1 - r, heatColor(frac))
       end
     end
-
-    local rpm = math.floor(math.max(0, heat) / CONFIG.heatPerRpm)
-    line("Output", ("~%s SU (%d RPM total)"):format(short(rpm * CONFIG.suPerRpm), rpm), colors.cyan)
-    if telemetry.capacity then
-      line("Network", ("%s / %s SU used"):format(short(telemetry.stress), short(telemetry.capacity)),
-        telemetry.stress > telemetry.capacity and colors.red or colors.cyan)
-    end
-
-    -- Newest sample on the right; the dashed line is the trip point.
-    local titleRow, bottom = y + 1, buttonTop - 2
-    local rows = bottom - titleRow
-    local function graph(x, width, g)
-      local samples, scale = g.samples, 1
-      if g.peak then -- scaled to the highest visible value, so low values are still readable
-        scale = 0.01
-        for i = math.max(1, #samples - width + 1), #samples do scale = math.max(scale, samples[i]) end
-        scale = math.min(1, scale)
-      end
-      text(x, titleRow, g.title(width, scale):sub(1, width), colors.lightGray)
-      text(x, bottom, ("_"):rep(width), colors.gray) -- baseline, visible at zero
-      for i = 0, math.min(#samples, width) - 1 do
-        local frac = math.max(0, math.min(1, samples[#samples - i]))
-        local height = math.min(rows, math.ceil(rows * frac / scale))
-        for row = bottom - height + 1, bottom do
-          text(x + width - 1 - i, row, " ", nil, g.colorOf(frac))
-        end
-      end
-      if g.lineAt then
-        text(x, bottom - math.ceil(rows * g.lineAt) + 1,
-          ("- "):rep(math.ceil(width / 2)):sub(1, width), colors.red)
-      end
-    end
-
-    local graphs = {}
-    if limit then
-      graphs[#graphs + 1] = { samples = history, colorOf = heatColor, lineAt = CONFIG.tripAt,
-        title = function(width) return ("Heat, last %ds"):format(math.min(#history, width)) end }
-    end
-    if telemetry.energy then
-      graphs[#graphs + 1] = { samples = energyHistory, colorOf = energyColor,
-        title = function() return "Charge " .. percent(telemetry.energy.fraction) end }
-    end
-    if telemetry.capacity then
-      graphs[#graphs + 1] = { samples = suHistory, colorOf = suColor, peak = true,
-        title = function(width, scale)
-          local used = ("SU %.1f%%"):format((suHistory[#suHistory] or 0) * 100)
-          local full = ("%s (top %d%%)"):format(used, math.ceil(scale * 100))
-          return #full <= width and full or used
-        end }
-    end
-    -- Side by side, two columns apart; as many as fit at 13 columns or more.
-    local count = math.min(#graphs, math.max(1, math.floor(w / 15)))
-    if rows < 3 or count == 0 then return end
-    local width = math.floor((w - 2 - 2 * (count - 1)) / count)
-    for i = 1, width > 0 and count or 0 do graph(2 + (i - 1) * (width + 2), width, graphs[i]) end
   end
 
-  if state.page == "log" then drawLog() else drawMain() end
+  -- SU used as bars, SU produced as a green mark above them; scaled to the most produced.
+  local function suGraph(top, height)
+    local width, rows, last = w - 2, height - 1, suHistory[#suHistory]
+    header(1, top, w, { "SU  " }, { "produced " .. short(last.produced), colors.lime },
+      { "  " }, { "used " .. short(last.used), colors.cyan })
+    local scale, first = 1, math.max(1, #suHistory - width + 1)
+    for i = first, #suHistory do scale = math.max(scale, suHistory[i].produced, suHistory[i].used) end
+    local bottom = top + rows
+    for i = 0, #suHistory - first do
+      local s, x = suHistory[#suHistory - i], 1 + width - i
+      local used = math.min(rows, math.ceil(rows * s.used / scale)) -- any use shows
+      local produced = barRows(s.produced / scale, rows)
+      for r = 0, used - 1 do cell(x, bottom - r, suColor(s.used, s.produced)) end
+      if produced > used then cell(x, bottom - produced + 1, colors.lime) end
+    end
+  end
+
+  -- The cube's net rate: charging rises above the line, draining hangs below it.
+  local function rateGraph(top, height)
+    local width, rows, cube = w - 2, height - 1, telemetry.energy
+    header(1, top, w, { "Cube  " }, { rateText(energyHistory[#energyHistory]),
+      energyHistory[#energyHistory] < 0 and colors.red or colors.lime }, { "  " .. percent(cube.fraction) })
+    local up = math.ceil(rows / 2)
+    local zero, down = top + up, rows - up
+    local scale, first = 20, math.max(1, #energyHistory - width + 1) -- at least 1 J/t
+    for i = first, #energyHistory do scale = math.max(scale, math.abs(energyHistory[i])) end
+    text(2, zero, ("_"):rep(width), colors.gray)
+    for i = 0, #energyHistory - first do
+      local rate, x = energyHistory[#energyHistory - i], 1 + width - i
+      for r = 0, barRows(rate / scale, up) - 1 do cell(x, zero - r, colors.lime) end
+      for r = 1, barRows(-rate / scale, down) do cell(x, zero + r, colors.red) end
+    end
+  end
+
+  local function drawMain(bottom)
+    local heat, limit = state.heat or 0, state.limit
+    local y = 4
+
+    -- Reactor: numbers on the left, a small heat graph on the right.
+    local graphW = w >= 40 and math.floor((w - 2) * 0.45) or 0
+    local leftW = w - 2 - (graphW > 0 and graphW + 1 or 0)
+    header(1, y, w, { "Reactor" })
+    local rpm = math.floor(math.max(0, heat) / CONFIG.heatPerRpm)
+    fields(2, y + 1, leftW, {
+      limit and { "Heat", ("%d / %d Q  %d%%"):format(heat, limit, heat / limit * 100), heatColor(heat / limit) }
+        or { "Heat", "no reading", colors.orange },
+      { "Shutdown", limit and ("at %d Q"):format(limit * CONFIG.tripAt) or "-", colors.lightGray },
+      { "Output", ("~%s SU  %d RPM"):format(short(rpm * CONFIG.suPerRpm), rpm), colors.cyan },
+    })
+    if graphW > 0 and limit then
+      text(w - graphW, y, ("Heat, last %ds"):format(math.min(#history, graphW)), colors.white, colors.gray, graphW)
+      heatGraph(w - graphW, y + 1, graphW, 3)
+    end
+    y = y + 4
+
+    -- Supply and Power side by side when there is room, else one under the other.
+    local supply, power = supplyRows(), powerRows()
+    if w >= 44 then
+      local half = math.floor((w - 1) / 2)
+      header(1, y, half, { "Supply" })
+      header(half + 2, y, w - half - 1, { "Power" })
+      fields(2, y + 1, half - 1, supply)
+      fields(half + 3, y + 1, w - half - 3, power)
+      y = y + 1 + math.max(#supply, #power)
+    else
+      header(1, y, w, { "Supply" })
+      fields(2, y + 1, w - 2, supply)
+      y = y + 1 + #supply
+      header(1, y, w, { "Power" })
+      fields(2, y + 1, w - 2, power)
+      y = y + 1 + #power
+    end
+
+    -- Power graphs share what is left; each needs a title and two rows.
+    local graphs = {}
+    if telemetry.capacity and #suHistory > 0 then graphs[#graphs + 1] = suGraph end
+    if telemetry.energy and #energyHistory > 0 then graphs[#graphs + 1] = rateGraph end
+    local space = bottom - y + 1
+    while #graphs > 0 and math.floor(space / #graphs) < 3 do graphs[#graphs] = nil end
+    for i, graph in ipairs(graphs) do
+      local each = math.floor(space / #graphs)
+      graph(y + (i - 1) * each, i == #graphs and space - (i - 1) * each or each)
+    end
+  end
+
+  if state.page == "log" then drawLog() else drawMain(buttonTop - 1) end
 
   local row, tripped = {}, state.mode == "TRIPPED"
   local specs = {
